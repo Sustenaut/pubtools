@@ -1,0 +1,7 @@
+{
+  "_comment": "The crates pubtools builds: only tools with no upstream binary. A release tagged CRATE-VERSION builds that crate's binaries for each target. pubrules pins each archive's sha256 in its own tools.json; nothing here is trusted by a download.",
+  "targets": ["x86_64-unknown-linux-musl"],
+  "crates": {
+    "cargo-vet": {"bins": ["cargo-vet"], "source": "https://github.com/mozilla/cargo-vet", "why": "its GitHub releases carry no binaries (checked 2026-12-24)"}
+  }
+}
