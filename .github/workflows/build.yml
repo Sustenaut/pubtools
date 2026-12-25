@@ -1,0 +1,98 @@
+# Builds a third-party Rust tool that publishes no binary, once for the fleet, so CI
+# downloads it at a pinned sha256 instead of compiling it on every cache miss
+# (operating-plane/label-release/prebuilt-tools.md, step 4).
+#
+# A release tagged CRATE-VERSION (cargo-vet-0.10.5) of a crate tools.json lists starts
+# it; so does a hand run naming a release made already. For each target it runs
+# `cargo install --locked` from crates.io on a GitHub-hosted runner, packs
+# BIN-VERSION-TARGET.tar.gz with its .sha256, attests the archives' build provenance,
+# and attaches what the release lacks, so a rerun is a no-op. Nothing a pull request
+# does reaches a job that can write.
+name: build
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag: { description: "The release made already, CRATE-VERSION", required: true, type: string }
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      crate: ${{ steps.plan.outputs.crate }}
+      version: ${{ steps.plan.outputs.version }}
+      bins: ${{ steps.plan.outputs.bins }}
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: The crate and version the tag names, and tools.json's entry for it
+        id: plan
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A hand run names a release made already: fail now, not after the build.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null
+          python3 plan.py "$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    steps:
+      - name: The stable toolchain, for the target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add "$TARGET"
+          case "$TARGET" in *-linux-musl) sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools ;; esac
+      - name: Build it from crates.io, with the crate's own lock file, and pack each binary
+        env:
+          CRATE: ${{ needs.plan.outputs.crate }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BINS: ${{ needs.plan.outputs.bins }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo install --locked "$CRATE" --version "=$VERSION" --target "$TARGET" --root "$RUNNER_TEMP/root"
+          { echo "### $CRATE $VERSION for $TARGET"; echo; echo "- $(rustc --version)";
+            echo "- cargo install --locked $CRATE --version =$VERSION --target $TARGET"; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/out"
+          for bin in $BINS; do
+            built="$RUNNER_TEMP/root/bin/$bin"
+            # The binary says the version it is named by, and a musl build links nothing at run time.
+            "$built" --version | grep -qwF "$VERSION" || { echo "$bin --version does not say $VERSION"; exit 1; }
+            case "$TARGET" in *-linux-musl)
+              file "$built" | grep -qE 'statically linked|static-pie linked' || { echo "$bin is not static: $(file "$built")"; exit 1; } ;;
+            esac
+            archive="$bin-$VERSION-$TARGET.tar.gz"
+            tar -czf "$RUNNER_TEMP/out/$archive" -C "$RUNNER_TEMP/root/bin" "$bin"
+            (cd "$RUNNER_TEMP/out" && sha256sum "$archive" > "$archive.sha256")
+          done
+          ls -l "$RUNNER_TEMP/out"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/out/*.tar.gz
+      - name: Attach what the release lacks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          attached="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for file in "$RUNNER_TEMP"/out/*; do
+            grep -qxF "$(basename "$file")" <<<"$attached" || gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+          done
